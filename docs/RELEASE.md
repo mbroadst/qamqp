@@ -4,6 +4,72 @@ Required baseline: Qt 5.15.2, GCC 10.2.1, C++11. Qt 6.5.3 is a separate CI
 build/test/package target using Qt 6's language requirements. RabbitMQ 3.13 is
 the live broker baseline. Do not equate local admission with broker confirmation.
 
+## Required Full-Validation Targets
+
+The configured release matrix retains Qt 5.15.2 on Ubuntu 22.04 and adds
+**Debian 13.8 Trixie + Qt 6.12 LTS, pinned to Qt 6.12.1, Linux amd64**.
+The historical Debian 11 / GCC 10.2.1 results remain separate evidence, not a
+description of the Ubuntu runner. Qt 6.5.3 parser/flow and package checks remain.
+A configured job is not certification: accept the target only after its full
+run succeeds on the release commit and tag. Other CPU architectures, GUI
+stacks and deployment images are not certified by the amd64 container.
+
+The [SDK Dockerfile](../tests/files/ci/Dockerfile.qt612) pins the Debian
+platform image digest, package snapshot (2026-12-08) and Qt Base 6.12.1 source
+SHA-256. It builds a release/shared, headless Qt SDK with Core, Network, Test,
+qmake and linked OpenSSL support. The build verifies `/etc/os-release`,
+`/etc/debian_version` (13.8) and the installed Qt version; a missing artifact,
+checksum mismatch or different distro is a failure, not a fallback target.
+The pinned RabbitMQ 3.13 image is also selected by its amd64 manifest digest.
+
+Provisioning requires access to Docker Hub, the Debian snapshot archive and
+the public Qt source mirror. No commercial SDK credentials are required.
+Qt is built with its open-source license acceptance; its licenses and any
+redistribution obligations still apply if distributing this SDK image.
+Only generic source archives and validation logs are uploaded, not the SDK
+image, ephemeral TLS private keys or local planning material.
+
+Build the SDK on a Linux Docker host:
+
+```bash
+docker build --platform linux/amd64 -f tests/files/ci/Dockerfile.qt612 \
+  -t qamqp-release-qt612 tests/files/ci
+docker image inspect qamqp-release-qt612
+```
+
+The workflow shows the full invocation: start a disposable TLS-enabled broker,
+provide a `rabbitmqctl` wrapper targeting that broker, and run
+`bash tests/files/ci/run-release-tests.sh /path/to/empty-output` on the selected
+target. The script tests the Git-free archive of **HEAD**, not uncommitted
+changes. Its required environment is:
+
+- `QAMQP_EXPECT_QT`: exact Qt patch (`5.15.2` or `6.12.1`).
+- `QAMQP_BROKER_CONTAINER`, `QAMQP_BROKER_IMAGE`: disposable broker name and
+  digest-pinned image reference.
+- `QAMQP_EXECUTION_IMAGE`: built SDK image content ID, or native runner identity.
+- `QAMQP_TEST_CA_CERT`: freshly generated trusted CA fixture path.
+- For Trixie: `QAMQP_EXPECT_DEBIAN=13.8`, `QAMQP_RUN_SANITIZERS=1`.
+
+The test environment needs the Docker CLI/socket for the existing broker
+restart test. Mount source read-only and use an empty output path outside it.
+Run only against a disposable broker; the tests stop/start its RabbitMQ app.
+
+Evidence includes source commit; execution and broker image identities; distro
+and point release; CPU architecture; compiler/C++ mode; CMake/qmake; Qt
+shared/static and debug configuration; TLS backend and OpenSSL build/runtime;
+Qt source checksum and configure summary; and the full `dpkg-query` package,
+version and architecture inventory after provisioning. XML/text results,
+function-discovery lists, build/package/sanitizer logs, soak results, the tested
+source archive and SHA-256 checksums are uploaded even when a test fails.
+Missing test functions, skipped tests and unexpected expected-failure results
+fail full validation. Do not substitute logs from an earlier commit.
+
+Maintainers must require both `Full release validation` matrix checks
+(Qt 5.15.2 / ubuntu-22.04 and Qt 6.12.1 / debian-13.8-amd64) in branch
+protection or the release ruleset, along with the retained parser/flow,
+package and sanitizer checks. Repository policy is a maintainer setting;
+adding workflow jobs alone does not configure branch protection.
+
 ## Reproducible Package Gate
 
 ```bash

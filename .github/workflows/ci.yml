@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  QAMQP_BROKER_IMAGE: rabbitmq:3.13-management@sha256:9cfb7e92ae7d296aec4d1ae799e431209f7ed57d55f9c929d95667d0ccf1c920
+
 jobs:
   broker-independent:
     name: Parser and flow tests (Qt ${{ matrix.qt }})
@@ -64,23 +67,52 @@ jobs:
           done
 
   rabbitmq-integration:
-    name: RabbitMQ integration (Qt 5.15.2)
+    name: Full release validation (Qt ${{ matrix.qt }}, ${{ matrix.environment }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - qt: '5.15.2'
+            environment: ubuntu-22.04
+            container: false
+          - qt: '6.12.1'
+            environment: debian-13.8-amd64
+            container: true
+    env:
+      QAMQP_BROKER_CONTAINER: qamqp-rabbitmq
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: jurplel/install-qt-action@v4
+        if: ${{ !matrix.container }}
         with:
-          version: "5.15.2"
+          version: ${{ matrix.qt }}
           host: linux
           target: desktop
           cache: true
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential openssl
+        run: sudo apt-get update && sudo apt-get install -y build-essential openssl cmake binutils python3
+
+      - name: Prepare evidence directory
+        run: mkdir -p "$RUNNER_TEMP/provisioning"
+
+      - name: Build pinned Debian 13.8 Qt SDK
+        if: matrix.container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --progress plain \
+            --file tests/files/ci/Dockerfile.qt612 \
+            --iidfile "$RUNNER_TEMP/qt-image-id" \
+            --tag qamqp-release-qt612 tests/files/ci \
+            2>&1 | tee "$RUNNER_TEMP/provisioning/qt-sdk-build.txt"
+          docker image inspect "$(cat "$RUNNER_TEMP/qt-image-id")" \
+            > "$RUNNER_TEMP/provisioning/execution-image.json"
 
       - name: Start RabbitMQ with TLS fixtures
         shell: bash
@@ -96,8 +128,8 @@ jobs:
             --mount "type=bind,src=$certificate_dir,dst=/certs,readonly" \
             --health-cmd 'rabbitmq-diagnostics -q ping' \
             --health-interval 2s --health-timeout 5s --health-retries 60 \
-            rabbitmq:3.13-management
-          for attempt in {1..60}; do
+            "$QAMQP_BROKER_IMAGE"
+          for ((attempt=1; attempt<=60; attempt++)); do
             state=$(docker inspect --format '{{.State.Health.Status}}' qamqp-rabbitmq)
             if [ "$state" = healthy ]; then
               break
@@ -105,68 +137,79 @@ jobs:
             sleep 2
           done
           test "$(docker inspect --format '{{.State.Health.Status}}' qamqp-rabbitmq)" = healthy
-          printf '#!/usr/bin/env bash\nexec docker exec --user rabbitmq qamqp-rabbitmq rabbitmqctl "$@"\n' \
+          # shellcheck disable=SC2016
+          printf '#!/usr/bin/env bash\nexec docker exec --user rabbitmq "${QAMQP_BROKER_CONTAINER:?}" rabbitmqctl "$@"\n' \
             > "$RUNNER_TEMP/rabbitmqctl"
           chmod +x "$RUNNER_TEMP/rabbitmqctl"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Build QAMQP and integration tests
+      - name: Run full Qt 5.15.2 release validation
+        if: ${{ !matrix.container }}
         shell: bash
-        run: |
-          set -euo pipefail
-          cd src
-          qmake src.pro
-          make -j2
-          for test in qamqpclient qamqpexchange qamqpqueue qamqpchannel; do
-            test_dir="../tests/auto/$test"
-            (
-              cd "$test_dir"
-              qmake "$test.pro"
-              make -j2
-            )
-          done
-
-      - name: Run RabbitMQ integration suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          tests/auto/qamqpclient/tst_qamqpclient -functions > "$RUNNER_TEMP/client-test-functions.txt"
-          for test in autoReconnect autoReconnectTimeout sslConnect sslRejectsUntrustedCertificate sslRejectsWrongPeerName; do
-            grep -Fx "$test()" "$RUNNER_TEMP/client-test-functions.txt"
-          done
-          for test in qamqpclient qamqpexchange qamqpqueue qamqpchannel; do
-            test_dir="tests/auto/$test"
-            executable="$(sed -n 's/^TARGET[[:space:]]*=[[:space:]]*//p' "$test_dir/$test.pro" | head -n 1 | tr -d '[:space:]')"
-            (cd "$test_dir" && timeout 25m "./$executable" -o "$RUNNER_TEMP/$test.txt",txt) || {
-              cat "$RUNNER_TEMP/$test.txt"
-              exit 1
-            }
-            cat "$RUNNER_TEMP/$test.txt"
-          done
-
-      - name: Run 100-cycle multi-channel reconnect soak
-        working-directory: tests/auto/qamqpclient
         env:
-          QAMQP_SOAK_CYCLES: '100'
+          QAMQP_EXPECT_QT: ${{ matrix.qt }}
         run: |
-          ./tst_qamqpclient multiChannelReconnectSoak -o "$RUNNER_TEMP/reconnect-soak.txt",txt
-          cat "$RUNNER_TEMP/reconnect-soak.txt"
+          set -euo pipefail
+          export QAMQP_EXECUTION_IMAGE="GitHub $ImageOS $ImageVersion"
+          bash tests/files/ci/run-release-tests.sh "$RUNNER_TEMP/release-validation" \
+            2>&1 | tee "$RUNNER_TEMP/provisioning/release-runner.txt"
+
+      - name: Run full Trixie Qt 6.12.1 release validation and sanitizers
+        if: matrix.container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 --network host \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP,dst=$RUNNER_TEMP" \
+            --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+            --workdir "$GITHUB_WORKSPACE" \
+            --env PATH="/opt/qt/bin:$RUNNER_TEMP:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            --env QAMQP_EXPECT_QT=6.12.1 --env QAMQP_EXPECT_DEBIAN=13.8 \
+            --env QAMQP_RUN_SANITIZERS=1 \
+            --env QAMQP_BROKER_CONTAINER --env QAMQP_BROKER_IMAGE \
+            --env QAMQP_TEST_CA_CERT --env GITHUB_SHA \
+            --env QAMQP_EXECUTION_IMAGE="$(cat "$RUNNER_TEMP/qt-image-id")" \
+            "$(cat "$RUNNER_TEMP/qt-image-id")" \
+            bash tests/files/ci/run-release-tests.sh "$RUNNER_TEMP/release-validation" \
+            2>&1 | tee "$RUNNER_TEMP/provisioning/release-runner.txt"
+
+      - name: Record RabbitMQ diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/provisioning"
+          if docker container inspect "$QAMQP_BROKER_CONTAINER" > /dev/null 2>&1; then
+            docker logs "$QAMQP_BROKER_CONTAINER" > "$RUNNER_TEMP/provisioning/broker.txt" 2>&1
+          fi
+
+      - name: Checksum validation evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          paths=(provisioning)
+          if [ -d release-validation/evidence ]; then paths+=(release-validation/evidence); fi
+          find "${paths[@]}" -type f -print0 | sort -z | xargs -0 sha256sum > validation-SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: broker-validation
+          name: full-validation-qt-${{ matrix.qt }}-${{ matrix.environment }}
           path: |
-            ${{ runner.temp }}/qamqp*.txt
-            ${{ runner.temp }}/reconnect-soak.txt
-          if-no-files-found: warn
+            ${{ runner.temp }}/provisioning/
+            ${{ runner.temp }}/release-validation/evidence/
+            ${{ runner.temp }}/validation-SHA256SUMS
+          if-no-files-found: error
 
-      - name: RabbitMQ diagnostics on failure
-        if: failure()
-        run: docker logs qamqp-rabbitmq
       - name: Stop RabbitMQ
         if: always()
-        run: docker rm -f qamqp-rabbitmq || true
+        shell: bash
+        run: |
+          if docker container inspect "$QAMQP_BROKER_CONTAINER" > /dev/null 2>&1; then
+            docker rm -f "$QAMQP_BROKER_CONTAINER"
+          fi
 
   source-packages:
     name: Git-free packages (Qt ${{ matrix.qt }})

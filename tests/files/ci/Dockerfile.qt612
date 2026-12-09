@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
+FROM debian:13.8-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+
+ENV QAMQP_QT_SOURCE_SHA256=cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53
+ENV PATH="/opt/qt/bin:${PATH}" \
+    CMAKE_PREFIX_PATH=/opt/qt \
+    LD_LIBRARY_PATH=/opt/qt/lib
+
+RUN test "$(cat /etc/debian_version)" = 13.8 \
+    && . /etc/os-release && test "$VERSION_CODENAME" = trixie \
+    && rm /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261208T000000Z trixie main' \
+       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261208T000000Z trixie-security main' \
+       > /etc/apt/sources.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       binutils build-essential ca-certificates cmake curl docker-cli git \
+       libssl-dev ninja-build openssl perl pkg-config python3 xz-utils \
+    && test "$(cat /etc/debian_version)" = 13.8 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir /qt-source /qt-build \
+    && curl --fail --location --retry 3 \
+       https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz \
+       -o /qtbase.tar.xz \
+    && echo "$QAMQP_QT_SOURCE_SHA256  /qtbase.tar.xz" | sha256sum --check --strict \
+    && tar -xJf /qtbase.tar.xz -C /qt-source --strip-components=1 \
+    && cd /qt-build \
+    && /qt-source/configure -prefix /opt/qt -release -shared -opensource \
+       -confirm-license -nomake examples -nomake tests -no-gui -no-widgets \
+       -openssl-linked \
+    && cmake --build . --parallel 2 \
+    && cmake --install . \
+    && cp config.summary /opt/qt/ci-config.summary \
+    && test "$(/opt/qt/bin/qmake -query QT_VERSION)" = 6.12.1 \
+    && rm -rf /qt-source /qt-build /qtbase.tar.xz
+
+ENV LANG=C.UTF-8

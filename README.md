@@ -25,6 +25,21 @@ GitHub Actions runs the parser and channel-flow suites without a broker on Qt
 certificates and runs the client, exchange, queue, and channel integration
 suites, including reconnect tests.
 
+The full release-validation matrix also configures a Linux amd64 target for
+**Debian 13.8 Trixie + Qt 6.12 LTS (exact Qt 6.12.1)**. It builds Qt Core,
+Network and Test from checksum-verified Qt Base sources in a digest-pinned
+Debian image, using a fixed Debian package snapshot. Both full-validation
+targets run all six suites, the 100-cycle multi-channel reconnect soak and
+Git-free shared/static CMake and qmake consumers. The Trixie target additionally
+runs parser/flow with ASan/UBSan and leak detection. Existing Qt 6.5.3 checks
+and the legacy sanitizer job remain in place.
+
+These are configured release gates, not a claim that the new target has passed
+or that another architecture is certified. Each run publishes the exact Qt
+patch, image identities, compiler, architecture, Qt/TLS configuration, complete
+installed package versions, test results and checksums. See
+[docs/RELEASE.md](docs/RELEASE.md) for reproduction and required-check policy.
+
 Build the library and all test targets out of tree with qmake:
 
 ```bash
