@@ -1,3 +1,19 @@
+# QAMQP 1.0.1 (unreleased)
+
+- Added `QAmqpQueue::discardedMessageCount()` and its `OverflowReason` overload
+  for lifetime total/per-reason discard diagnostics. Counts update before the
+  existing signal, saturate independently at the maximum unsigned 64-bit value,
+  and do not reset on reconnect, reconsume, redeclaration, clear, purge or
+  removal of the broker queue.
+- Kept no-ack discard permanently non-requeueable and preserved all existing
+  signal signatures, enum values, receive limits and overflow decisions.
+- Documented generic application-owned asynchronous refresh after loss,
+  including coalescing, obsolete-result rejection and object lifetime handling.
+  Counters do not measure RSS or detect every possible source of lost state.
+- These are additive non-virtual APIs with private storage; public object
+  layout and SONAME 1 are unchanged. Release version metadata remains 1.0.0
+  until the release-preparation step.
+
 # QAMQP 1.0.0
 
 ## Compatibility and Migration

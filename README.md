@@ -184,6 +184,163 @@ bound memory for `coNoAck` consumers. Drain the queue promptly with `dequeue()`;
 `QAmqpQueue` no longer publicly inherits `QQueue` so callers cannot bypass byte
 accounting through inherited mutators.
 
+#### discard diagnostics and application recovery
+
+`discardedMessageCount()` returns the queue object's lifetime number of
+reported overflow discards. `discardedMessageCount(reason)` counts only that
+`OverflowReason`; `NoOverflow` returns zero. Both counts are updated **before**
+`messageDiscarded(deliveryTag, reason)` is emitted, once per discarded delivery,
+not per body frame or payload byte. This includes empty deliveries and the
+protocol-level body-size cap. Counts start at zero and survive reconnect,
+cancel/reconsume, redeclaration, removal, purge and `clear()` on the same
+object. Only a new queue object starts a new lifetime; removing/recreating a
+broker queue does not necessarily create a new client-side object.
+
+Each unsigned 64-bit count independently saturates at `2^64 - 1`; it never
+wraps. After saturation the total need not equal the sum of the reason counts.
+Counters are diagnostics, not byte/RSS measurements or a complete loss ledger:
+partial delivery lost on disconnect, application clearing and broker-side loss
+are not overflow events. There is no counter reset API.
+
+For `coNoAck`, a reported discard is permanent from the broker's perspective.
+Do not try to reject/requeue its delivery tag. Identify the affected stream
+using the emitting queue's `name()`, `channelNumber()` and an application-owned
+stream identity; delivery tags can repeat after reconnect and across channels.
+Mark affected application state stale and decide whether/how to fetch a usable
+snapshot or otherwise recover it. Neither QoS/prefetch nor a successful
+transport reconnect restores lost state.
+
+The following application-side example coalesces refresh requests per stream.
+Use one derived `LossRecovery` instance per queue and parent it to the
+application owner. Its three virtual hooks are **application functions**, not
+QAMQP APIs. `requestSnapshot()` must be nonblocking, enforce a timeout and
+invoke its completion exactly once on this event loop, including on failure
+or cancellation. `usable` means a validated snapshot exists, not merely an HTTP
+success status. `applySnapshot()` must validate and reconcile snapshot/live
+event ordering according to the application's service contract, returning
+false if freshness cannot be established. It is never called for an obsolete
+generation or a destroyed queue.
+
+```cpp
+#include <qamqpclient.h>
+#include <qamqpqueue.h>
+#include <QByteArray>
+#include <QDebug>
+#include <QPointer>
+#include <QTimer>
+#include <functional>
+
+class LossRecovery : public QObject
+{
+public:
+    using Completion = std::function<void(bool usable, const QByteArray &snapshot)>;
+
+    LossRecovery(QAmqpClient *client, QAmqpQueue *queue,
+                 const QString &stream, QObject *owner)
+        : QObject(owner), queue_(queue), stream_(stream), timer_(this)
+    {
+        timer_.setSingleShot(true);
+        timer_.setInterval(0);
+        connect(&timer_, &QTimer::timeout, this, &LossRecovery::refresh);
+        connect(queue, &QAmqpQueue::messageDiscarded, this,
+                [this](qlonglong tag, QAmqpQueue::OverflowReason reason) {
+            qWarning() << stream_ << "queue" << queue_->name()
+                       << "channel" << queue_->channelNumber()
+                       << "discarded delivery" << tag << "reason" << reason
+                       << "total discarded" << queue_->discardedMessageCount();
+            invalidateState();
+        });
+        connect(client, &QAmqpClient::disconnected, this, [this] { invalidateState(); });
+        connect(queue, &QAmqpQueue::cancelled, this, [this] { invalidateState(); });
+        connect(queue, &QObject::destroyed, this, [this] { invalidateState(); });
+        connect(queue, &QAmqpQueue::consuming, this, [this] { retryRefresh(); });
+    }
+
+    void invalidateState()
+    {
+        ++generation_;
+        stale_ = true;
+        timer_.start();
+    }
+
+    void retryRefresh()
+    {
+        if (stale_)
+            timer_.start();
+    }
+
+protected:
+    virtual void markStateStale() = 0;
+    virtual void requestSnapshot(Completion complete) = 0;
+    virtual bool applySnapshot(const QByteArray &snapshot) = 0;
+
+private:
+    void refresh()
+    {
+        if (!stale_)
+            return;
+        QPointer<LossRecovery> self(this);
+        markStateStale();
+        if (!self || pending_ || !queue_ || !queue_->isConsuming())
+            return;
+        pending_ = true;
+        const quint64 generation = generation_;
+        requestSnapshot([self, generation](bool usable, const QByteArray &snapshot) {
+            if (!self)
+                return;
+            self->pending_ = false;
+            if (generation != self->generation_ || !self->queue_ ||
+                !self->queue_->isConsuming()) {
+                self->retryRefresh();
+                return;
+            }
+            if (!usable) {
+                qWarning() << self->stream_ << "refresh failed; state remains stale";
+                return;
+            }
+            const bool applied = self->applySnapshot(snapshot);
+            if (!self)
+                return;
+            if (generation != self->generation_ || !self->queue_ ||
+                !self->queue_->isConsuming()) {
+                self->retryRefresh();
+                return;
+            }
+            if (applied)
+                self->stale_ = false;
+            else
+                qWarning() << self->stream_ << "snapshot ordering unresolved; state remains stale";
+        });
+    }
+
+    QPointer<QAmqpQueue> queue_;
+    QString stream_;
+    QTimer timer_;
+    quint64 generation_ = 0;
+    bool stale_ = false;
+    bool pending_ = false;
+};
+```
+
+Install the observer before consuming, with the receive limits configured
+above. The application still drains deliveries and redeclares/rebinds/reconsumes
+after reconnect using the existing signals. `consuming` only gates when a
+refresh can start; it does not mean state is fresh. Call `invalidateState()`
+when other application evidence indicates stale state, and `retryRefresh()`
+under an application-chosen retry/backoff policy after a failed or unusable
+refresh. A new discard while a request is pending invalidates its generation;
+its completion is ignored and at most one replacement request is scheduled.
+Context-bound timers/connections and weak pointers prevent late completion
+from accessing a destroyed observer or queue. Keep all objects and completion
+callbacks on the client's event loop; do not enter a nested wait.
+
+A generation check prevents known obsolete refresh results from being applied,
+but cannot supply missing service-side ordering/version information. A next
+delivery or successful REST call alone is not proof of fresh application state.
+Snapshot/event reconciliation, retry, duplicate handling and any
+application-specific resynchronization remain outside QAMQP; the library sends
+no application recovery messages.
+
 #### publish buffering and delivery
 `QAmqpExchange::publish()` returns a `PublishResult` describing local admission:
 `AcceptedForWrite`, `Queued`, `RejectedLimit`, `NotConnected`, or `RejectedInvalid`. `Queued` and

@@ -1,6 +1,6 @@
 #include <float.h>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 
 #include <QScopedPointer>
@@ -56,6 +56,7 @@ private Q_SLOTS:
     void cleanupOnDeletion();
     void receiveOverflowRecovery_data();
     void receiveOverflowRecovery();
+    void discardCountersArePerQueue();
     void publishAdmissionIsNotBrokerConfirmation();
 
 private:
@@ -163,6 +164,12 @@ void tst_QAMQPQueue::receiveOverflowRecovery()
         ++expectedDiscarded;
         QTRY_COMPARE(received.count(), expectedReceived);
         QTRY_COMPARE(discarded.count(), expectedDiscarded);
+        QCOMPARE(queue->discardedMessageCount(), quint64(expectedDiscarded));
+        for (int value = QAmqpQueue::MessageSizeLimitExceeded;
+             value <= QAmqpQueue::BufferedByteLimitExceeded; ++value) {
+            QCOMPARE(queue->discardedMessageCount(static_cast<QAmqpQueue::OverflowReason>(value)),
+                     value == reason ? quint64(expectedDiscarded) : quint64(0));
+        }
         QTRY_COMPARE(queue->bufferedMessageCount(), 1);
         QCOMPARE(queue->bufferedMessageBytes(), qlonglong(firstPayload.size()));
         QCOMPARE(discarded.last().at(1).value<QAmqpQueue::OverflowReason>(),
@@ -195,6 +202,7 @@ void tst_QAMQPQueue::receiveOverflowRecovery()
             const int consumingBefore = consuming.count();
             QVERIFY(queue->consume(consumeOptions));
             QTRY_COMPARE(consuming.count(), consumingBefore + 1);
+            QCOMPARE(queue->discardedMessageCount(), quint64(expectedDiscarded));
         }
         queue->setMaxMessageSize(bodyLimit);
         const QAmqpExchange::PublishResult recovery = exchange->publish(recoveryPayload, name, "application/octet-stream");
@@ -225,13 +233,60 @@ void tst_QAMQPQueue::receiveOverflowRecovery()
             const int consumingBefore = consuming.count();
             QVERIFY(queue->consume(consumeOptions));
             QTRY_COMPARE(consuming.count(), consumingBefore + 1);
+            QCOMPARE(queue->discardedMessageCount(), quint64(expectedDiscarded));
         }
     }
     QCOMPARE(errors.count(), 0);
     QCOMPARE(discarded.count(), 3);
+    QSignalSpy purged(queue, &QAmqpQueue::purged);
+    queue->purge();
+    QTRY_COMPARE(purged.count(), 1);
+    queue->clear();
+    QCOMPARE(queue->discardedMessageCount(), quint64(3));
     QSignalSpy removed(queue, &QAmqpQueue::removed);
     queue->remove(QAmqpQueue::roForce);
     QTRY_COMPARE(removed.count(), 1);
+    QCOMPARE(queue->discardedMessageCount(), quint64(3));
+}
+
+void tst_QAMQPQueue::discardCountersArePerQueue()
+{
+    const QString prefix = "counter-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QAmqpQueue *queues[2];
+    for (int index = 0; index < 2; ++index) {
+        QAmqpQueue *queue = client->createQueue(prefix + QString::number(index));
+        QVERIFY(queue);
+        queues[index] = queue;
+        queue->setMaxBufferedMessages(1);
+        QSignalSpy declared(queue, &QAmqpQueue::declared);
+        QSignalSpy consuming(queue, &QAmqpQueue::consuming);
+        queue->declare(QAmqpQueue::Durable);
+        QTRY_COMPARE(declared.count(), 1);
+        QVERIFY(queue->consume(QAmqpQueue::coNoAck));
+        QTRY_COMPARE(consuming.count(), 1);
+    }
+    QAmqpExchange *exchange = client->createExchange();
+    QVERIFY(exchange);
+    for (int phase = 0; phase < 3; ++phase) {
+        QAmqpQueue *queue = queues[phase % 2];
+        queue->clear();
+        for (int message = 0; message < 2; ++message) {
+            const auto result = exchange->publish("data", queue->name());
+            QVERIFY(result == QAmqpExchange::AcceptedForWrite || result == QAmqpExchange::Queued);
+        }
+        QTRY_COMPARE(queue->discardedMessageCount(), quint64(phase == 2 ? 2 : 1));
+        QTRY_COMPARE(queue->bufferedMessageCount(), 1);
+        QCOMPARE(queues[0]->discardedMessageCount(), quint64(phase == 2 ? 2 : 1));
+        QCOMPARE(queues[1]->discardedMessageCount(), quint64(phase == 0 ? 0 : 1));
+    }
+    for (int index = 0; index < 2; ++index) {
+        QAmqpQueue *queue = queues[index];
+        QSignalSpy removed(queue, &QAmqpQueue::removed);
+        queue->remove(QAmqpQueue::roForce);
+        QTRY_COMPARE(removed.count(), 1);
+        QCOMPARE(queue->discardedMessageCount(QAmqpQueue::BufferedMessageCountLimitExceeded),
+                 quint64(index == 0 ? 2 : 1));
+    }
 }
 
 void tst_QAMQPQueue::publishAdmissionIsNotBrokerConfirmation()

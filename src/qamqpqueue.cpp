@@ -1,11 +1,12 @@
 #include <QCoreApplication>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #include <QDebug>
 #include <QDataStream>
 #include <QFile>
+#include <limits>
 
 #include "qamqpclient.h"
 #include "qamqpclient_p.h"
@@ -31,7 +32,9 @@ QAmqpQueuePrivate::QAmqpQueuePrivate(QAmqpQueue *q)
     maxMessageSize(AMQP_MESSAGE_MAX),
     discardingMessage(false),
     discardReason(QAmqpQueue::MessageSizeLimitExceeded),
-    discardedDeliveryTag(0)
+    discardedDeliveryTag(0),
+    discardedMessages(0),
+    discardedMessagesByReason()
 {
 }
 
@@ -98,6 +101,22 @@ void QAmqpQueuePrivate::clearMessages()
 {
     messages.clear();
     bufferedBytes = 0;
+}
+
+void QAmqpQueuePrivate::discardMessage(qlonglong deliveryTag, QAmqpQueue::OverflowReason reason)
+{
+    Q_Q(QAmqpQueue);
+    if (!q)
+        return;
+    Q_ASSERT(reason >= QAmqpQueue::MessageSizeLimitExceeded &&
+             reason <= QAmqpQueue::BufferedByteLimitExceeded);
+    const quint64 maximum = std::numeric_limits<quint64>::max();
+    if (discardedMessages < maximum)
+        ++discardedMessages;
+    quint64 &reasonCount = discardedMessagesByReason[reason];
+    if (reasonCount < maximum)
+        ++reasonCount;
+    Q_EMIT q->messageDiscarded(deliveryTag, reason);
 }
 
 bool QAmqpQueuePrivate::_q_method(const QAmqpMethodFrame &frame)
@@ -168,9 +187,8 @@ void QAmqpQueuePrivate::_q_content(const QAmqpContentFrame &frame)
     if (!isAcceptableBodySize(frame.bodySize())) {
         qAmqpDebug() << Q_FUNC_INFO << "rejecting message, declared body size out of range:"
                      << frame.bodySize();
-        if (frame.bodySize() > AMQP_MESSAGE_MAX && currentMessage.isValid() && q)
-            Q_EMIT q->messageDiscarded(currentMessage.d->deliveryTag,
-                                        QAmqpQueue::MessageSizeLimitExceeded);
+        if (frame.bodySize() > AMQP_MESSAGE_MAX && currentMessage.isValid())
+            discardMessage(currentMessage.d->deliveryTag, QAmqpQueue::MessageSizeLimitExceeded);
         currentMessage = QAmqpMessage();
         return;
     }
@@ -181,8 +199,7 @@ void QAmqpQueuePrivate::_q_content(const QAmqpContentFrame &frame)
     if (int(discardReason) >= 0) {
         discardingMessage = true;
         discardedDeliveryTag = currentMessage.d->deliveryTag;
-        if (q)
-            Q_EMIT q->messageDiscarded(discardedDeliveryTag, discardReason);
+        discardMessage(discardedDeliveryTag, discardReason);
         if (currentMessage.d->leftSize == 0) {
             currentMessage = QAmqpMessage();
             discardingMessage = false;
@@ -507,6 +524,24 @@ qlonglong QAmqpQueue::bufferedMessageBytes() const
 {
     Q_D(const QAmqpQueue);
     return d->bufferedBytes + d->currentMessage.payload().size();
+}
+
+quint64 QAmqpQueue::discardedMessageCount() const
+{
+    Q_D(const QAmqpQueue);
+    return d->discardedMessages;
+}
+
+quint64 QAmqpQueue::discardedMessageCount(OverflowReason reason) const
+{
+    Q_D(const QAmqpQueue);
+    if (reason == NoOverflow)
+        return 0;
+    if (reason < MessageSizeLimitExceeded || reason > BufferedByteLimitExceeded) {
+        qAmqpDebug() << Q_FUNC_INFO << "invalid overflow reason:" << int(reason);
+        return 0;
+    }
+    return d->discardedMessagesByReason[reason];
 }
 
 int QAmqpQueue::size() const

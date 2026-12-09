@@ -1,6 +1,6 @@
 #ifndef QAMQPQUEUE_P_H
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. Upstream: https://github.com/mbroadst/qamqp
+ * Modified: 2026-12-08. Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  * See LICENSING.md at repository root for inherited rights and notices. */
 #define QAMQPQUEUE_P_H
@@ -44,6 +44,7 @@ public:
     void enqueueMessage(const QAmqpMessage &message);
     QAmqpMessage dequeueMessage();
     void clearMessages();
+    void discardMessage(qlonglong deliveryTag, QAmqpQueue::OverflowReason reason);
 
     virtual void resetInternalState();
 
@@ -87,6 +88,8 @@ public:
     bool discardingMessage;
     QAmqpQueue::OverflowReason discardReason;
     qlonglong discardedDeliveryTag;
+    quint64 discardedMessages;
+    quint64 discardedMessagesByReason[QAmqpQueue::BufferedByteLimitExceeded + 1];
 
     Q_DECLARE_PUBLIC(QAmqpQueue)
 

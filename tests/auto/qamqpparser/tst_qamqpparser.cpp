@@ -1,11 +1,12 @@
 #include <QtTest/QtTest>
 /* Fork modifications Copyright (C) 2026 Fabian Suhr (YearsLaterFixed).
- * Modified: 2026-11-04. See LICENSING.md at repository root for inherited rights.
+ * Modified: 2026-12-08. See LICENSING.md at repository root for inherited rights.
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp */
 #include <QRandomGenerator>
 #include <QSslSocket>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <limits>
 
 #include "qamqpframe_p.h"
 #include "qamqpclient_p.h"
@@ -57,6 +58,9 @@ private Q_SLOTS:
     void queueBufferLimitConfiguration();
     void queueBufferAccountingAndOverflow();
     void queueProtocolBodyCapEmitsDiscard();
+    void queueDiscardCounters_data();
+    void queueDiscardCounters();
+    void queueDiscardCounterSaturation();
     void partialBodyDisconnectResetsDelivery_data();
     void partialBodyDisconnectResetsDelivery();
 
@@ -836,6 +840,17 @@ void tst_QAMQPParser::queueBufferLimitConfiguration()
     QCOMPARE(queue->maxMessageSize(), qlonglong(1024));
 }
 
+class PartialDeliveryClient : public QAmqpClient
+{
+public:
+    QAmqpClientPrivate *state() { return d_func(); }
+    QAmqpQueuePrivate *queueState(QAmqpQueue *queue)
+    {
+        const auto handlers = state()->methodHandlersByChannel.value(queue->channelNumber());
+        return handlers.isEmpty() ? nullptr : dynamic_cast<QAmqpQueuePrivate *>(handlers.first());
+    }
+};
+
 static void deliverMessage(QAmqpQueuePrivate &queue, qulonglong deliveryTag)
 {
     QAmqpMethodFrame delivery(QAmqpFrame::Basic, QAmqpQueuePrivate::bmDeliver);
@@ -853,13 +868,14 @@ static void deliverMessage(QAmqpQueuePrivate &queue, qulonglong deliveryTag)
 
 void tst_QAMQPParser::queueBufferAccountingAndOverflow()
 {
-    QAmqpClient client;
+    PartialDeliveryClient client;
     QAmqpQueue *publicQueue = client.createQueue("queue-buffer-overflow-test");
     QVERIFY(publicQueue);
     QSignalSpy discarded(publicQueue, &QAmqpQueue::messageDiscarded);
 
-    QAmqpQueuePrivate queue(publicQueue);
-    queue.channelNumber = 1;
+    QAmqpQueuePrivate *state = client.queueState(publicQueue);
+    QVERIFY(state);
+    QAmqpQueuePrivate &queue = *state;
     queue.maxBufferedMessages = 1;
     queue.maxBufferedBytes = 4;
     queue.maxMessageSize = 4;
@@ -883,6 +899,7 @@ void tst_QAMQPParser::queueBufferAccountingAndOverflow()
     QVERIFY(!queue.discardingMessage);
     QVERIFY(!queue.currentMessage.isValid());
     QCOMPARE(discarded.count(), 1);
+    QCOMPARE(publicQueue->discardedMessageCount(), quint64(1));
     QCOMPARE(discarded.at(0).at(0).toLongLong(), qlonglong(2));
     QCOMPARE(discarded.at(0).at(1).value<QAmqpQueue::OverflowReason>(),
              QAmqpQueue::BufferedMessageCountLimitExceeded);
@@ -894,13 +911,21 @@ void tst_QAMQPParser::queueBufferAccountingAndOverflow()
 
 void tst_QAMQPParser::queueProtocolBodyCapEmitsDiscard()
 {
-    QAmqpClient client;
+    PartialDeliveryClient client;
     QAmqpQueue *publicQueue = client.createQueue("queue-protocol-body-limit-test");
     QVERIFY(publicQueue);
     QSignalSpy discarded(publicQueue, &QAmqpQueue::messageDiscarded);
 
-    QAmqpQueuePrivate queue(publicQueue);
-    queue.channelNumber = 1;
+    QAmqpQueuePrivate *state = client.queueState(publicQueue);
+    QVERIFY(state);
+    QAmqpQueuePrivate &queue = *state;
+    quint64 observed = 0;
+    QObject::connect(publicQueue, &QAmqpQueue::messageDiscarded, publicQueue,
+                     [&](qlonglong, QAmqpQueue::OverflowReason reason) {
+        ++observed;
+        QCOMPARE(publicQueue->discardedMessageCount(), observed);
+        QCOMPARE(publicQueue->discardedMessageCount(reason), observed);
+    });
     deliverMessage(queue, 17);
     QAmqpContentFrame header(QAmqpFrame::Basic);
     header.setChannel(queue.channelNumber);
@@ -908,17 +933,124 @@ void tst_QAMQPParser::queueProtocolBodyCapEmitsDiscard()
     queue._q_content(header);
 
     QCOMPARE(discarded.count(), 1);
+    QCOMPARE(observed, quint64(1));
     QCOMPARE(discarded.at(0).at(0).toLongLong(), qlonglong(17));
     QCOMPARE(discarded.at(0).at(1).value<QAmqpQueue::OverflowReason>(),
              QAmqpQueue::MessageSizeLimitExceeded);
     QVERIFY(!queue.currentMessage.isValid());
 }
 
-class PartialDeliveryClient : public QAmqpClient
+void tst_QAMQPParser::queueDiscardCounters_data()
 {
-public:
-    QAmqpClientPrivate *state() { return d_func(); }
-};
+    QTest::addColumn<int>("reason");
+    QTest::addColumn<int>("countLimit");
+    QTest::addColumn<qlonglong>("byteLimit");
+    QTest::addColumn<qlonglong>("bodyLimit");
+    QTest::addColumn<int>("bodySize");
+    QTest::newRow("body-limit") << int(QAmqpQueue::MessageSizeLimitExceeded)
+        << 0 << qlonglong(0) << qlonglong(3) << 4;
+    QTest::newRow("empty-count-limit") << int(QAmqpQueue::BufferedMessageCountLimitExceeded)
+        << 1 << qlonglong(0) << qlonglong(0) << 0;
+    QTest::newRow("multi-frame-count-limit") << int(QAmqpQueue::BufferedMessageCountLimitExceeded)
+        << 1 << qlonglong(0) << qlonglong(0) << 6;
+    QTest::newRow("byte-limit") << int(QAmqpQueue::BufferedByteLimitExceeded)
+        << 0 << qlonglong(5) << qlonglong(0) << 2;
+}
+
+void tst_QAMQPParser::queueDiscardCounters()
+{
+    QFETCH(int, reason);
+    QFETCH(int, countLimit);
+    QFETCH(qlonglong, byteLimit);
+    QFETCH(qlonglong, bodyLimit);
+    QFETCH(int, bodySize);
+    PartialDeliveryClient client;
+    QAmqpQueue *queue = client.createQueue("discard-counter");
+    QAmqpQueue *other = client.createQueue("other-counter");
+    QVERIFY(queue);
+    QVERIFY(other);
+    QAmqpQueuePrivate *state = client.queueState(queue);
+    QVERIFY(state);
+    QSignalSpy discarded(queue, &QAmqpQueue::messageDiscarded);
+    quint64 observed = 0;
+    QObject::connect(queue, &QAmqpQueue::messageDiscarded, queue,
+                     [&](qlonglong, QAmqpQueue::OverflowReason actualReason) {
+        ++observed;
+        QCOMPARE(int(actualReason), reason);
+        QCOMPARE(queue->discardedMessageCount(), observed);
+        QCOMPARE(queue->discardedMessageCount(actualReason), observed);
+    });
+    QCOMPARE(queue->discardedMessageCount(), quint64(0));
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        queue->setMaxBufferedMessages(0);
+        queue->setMaxBufferedBytes(0);
+        queue->setMaxMessageSize(0);
+        deliverMessage(*state, cycle * 2 + 1);
+        QAmqpContentFrame header(QAmqpFrame::Basic);
+        header.setChannel(queue->channelNumber());
+        header.setBodySize(4);
+        state->_q_content(header);
+        QAmqpContentBodyFrame body;
+        body.setChannel(queue->channelNumber());
+        body.setBody("seed");
+        state->_q_body(body);
+        QCOMPARE(queue->discardedMessageCount(), quint64(cycle));
+        queue->setMaxBufferedMessages(countLimit);
+        queue->setMaxBufferedBytes(byteLimit);
+        queue->setMaxMessageSize(bodyLimit);
+        deliverMessage(*state, cycle * 2 + 2);
+        header.setBodySize(bodySize);
+        state->_q_content(header);
+        QCOMPARE(observed, quint64(cycle + 1));
+        for (int offset = 0; offset < bodySize; ++offset) {
+            body.setBody("x");
+            state->_q_body(body);
+            QCOMPARE(queue->discardedMessageCount(), observed);
+        }
+        QCOMPARE(discarded.count(), cycle + 1);
+        QCOMPARE(queue->dequeue().payload(), QByteArray("seed"));
+        queue->clear();
+        state->resetInternalState();
+        QCOMPARE(queue->discardedMessageCount(), observed);
+        QCOMPARE(other->discardedMessageCount(), quint64(0));
+        QCOMPARE(queue->discardedMessageCount(QAmqpQueue::NoOverflow), quint64(0));
+        for (int value = QAmqpQueue::MessageSizeLimitExceeded;
+             value <= QAmqpQueue::BufferedByteLimitExceeded; ++value) {
+            QCOMPARE(queue->discardedMessageCount(static_cast<QAmqpQueue::OverflowReason>(value)),
+                     value == reason ? observed : quint64(0));
+        }
+    }
+}
+
+void tst_QAMQPParser::queueDiscardCounterSaturation()
+{
+    PartialDeliveryClient client;
+    QAmqpQueue *queue = client.createQueue("discard-saturation");
+    QVERIFY(queue);
+    QAmqpQueuePrivate *state = client.queueState(queue);
+    QVERIFY(state);
+    const quint64 maximum = std::numeric_limits<quint64>::max();
+    state->discardedMessages = maximum - 1;
+    state->discardedMessagesByReason[QAmqpQueue::MessageSizeLimitExceeded] = maximum - 1;
+    QSignalSpy discarded(queue, &QAmqpQueue::messageDiscarded);
+    for (int delivery = 1; delivery <= 3; ++delivery) {
+        queue->setMaxMessageSize(delivery < 3 ? 1 : 0);
+        queue->setMaxBufferedBytes(delivery < 3 ? 0 : 1);
+        deliverMessage(*state, delivery);
+        QAmqpContentFrame header(QAmqpFrame::Basic);
+        header.setChannel(queue->channelNumber());
+        header.setBodySize(2);
+        state->_q_content(header);
+        QAmqpContentBodyFrame body;
+        body.setChannel(queue->channelNumber());
+        body.setBody("xx");
+        state->_q_body(body);
+        QCOMPARE(queue->discardedMessageCount(), maximum);
+        QCOMPARE(queue->discardedMessageCount(QAmqpQueue::MessageSizeLimitExceeded), maximum);
+    }
+    QCOMPARE(discarded.count(), 3);
+    QCOMPARE(queue->discardedMessageCount(QAmqpQueue::BufferedByteLimitExceeded), quint64(1));
+}
 
 static QByteArray serializeTestFrame(const QAmqpFrame &frame)
 {
@@ -1074,6 +1206,7 @@ void tst_QAMQPParser::partialBodyDisconnectResetsDelivery()
     QCOMPARE(consuming.count(), 6);
     QCOMPARE(received.count(), 3);
     QCOMPARE(discarded.count(), 0);
+    QCOMPARE(queue->discardedMessageCount(), quint64(0));
     QCOMPARE(errors.count(), 0);
 }
 

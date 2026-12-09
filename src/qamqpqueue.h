@@ -3,7 +3,7 @@
  * Copyright (C) 2012-2014 Alexey Shcherbakov
  * Copyright (C) 2014-2015 Matt Broadstone
  * Copyright (C) 2026 Fabian Suhr (YearsLaterFixed)
- * Modified: 2026-11-04 - fork maintenance and release hardening.
+ * Modified: 2026-12-08 - lifetime discard diagnostics.
  * Upstream: https://github.com/mbroadst/qamqp
  * Fork/Contact: https://github.com/YearsLaterFixed/qamqp
  *
@@ -101,6 +101,11 @@ public:
     void setMaxMessageSize(qlonglong maximum);
     int bufferedMessageCount() const;
     qlonglong bufferedMessageBytes() const;
+
+    // Lifetime delivery counts, updated before messageDiscarded; saturate at
+    // the maximum quint64 value. NoOverflow has a count of zero.
+    quint64 discardedMessageCount() const;
+    quint64 discardedMessageCount(OverflowReason reason) const;
 
     int size() const;
     bool isEmpty() const;
